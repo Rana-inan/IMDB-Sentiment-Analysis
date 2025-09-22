@@ -1,0 +1,146 @@
+import json
+import re
+from sklearn.model_selection import train_test_split
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import GridSearchCV
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, average_precision_score
+import os
+
+# Preprocessing function to handle negations
+def handle_negations(text):
+    text = re.sub(r"\bnot\s+(\w+)", r"not_\1", text)  # Converts 'not good' to 'not_good'
+    text = re.sub(r"\bno\s+(\w+)", r"no_\1", text)    # Converts 'no good' to 'no_good'
+    return text
+
+# Enhanced sentiment resolution with a scoring system
+def calculate_sentiment_score(text):
+    positive_markers = ["not_terrible", "not_bad", "not_worst"]
+    negative_markers = ["not_good","not_amazing"]
+    positive_score = sum(1 for word in positive_markers if word in text)
+    negative_score = sum(1 for word in negative_markers if word in text)
+
+    # Handle conflicting sentiments
+    if positive_score > 0 and negative_score > 0:
+        return "negative"  # Default to negative for conflicting sentiments
+    elif positive_score > negative_score:
+        return "positive"
+    elif negative_score > positive_score:
+        return "negative"
+    return None  # Default to None for neutral/unknown cases
+
+# Lexicon-based sentiment prediction
+def lexicon_based_prediction(text):
+    sentiment_score = calculate_sentiment_score(text)
+    if sentiment_score:
+        return sentiment_score
+    return None
+
+# Load dataset
+file_path = 'cleaned_data.json'  # Update this to the correct path
+model_path = 'logistic_regression_model_manual_save.txt'
+
+# Check if model already exists
+if os.path.exists(model_path):
+    print("Loading the saved model...")
+    with open(model_path, 'r') as model_file:
+        model_data = json.load(model_file)
+        best_model = Pipeline([
+            ('tfidf', TfidfVectorizer(stop_words='english', ngram_range=(1, 2), max_df=model_data['tfidf']['max_df'], min_df=model_data['tfidf']['min_df'])),
+            ('lr', LogisticRegression(C=model_data['lr']['C'], max_iter=1000))
+        ])
+        best_model.fit(model_data['X_train'], model_data['y_train'])
+
+        # Print saved metrics
+        print(f"Model Accuracy (from saved data): {model_data['metrics']['accuracy'] * 100:.2f}%")
+        print("Classification Report (from saved data):")
+        print(model_data['metrics']['classification_report'])
+        print("Confusion Matrix (from saved data):")
+        print(model_data['metrics']['confusion_matrix'])
+        print(f"Average Precision (AP) (from saved data): {model_data['metrics']['average_precision']:.2f}")
+else:
+    print("Training a new model...")
+
+    with open(file_path, 'r') as file:
+        reviews = json.load(file)
+
+    # Apply negation handling
+    comments = [handle_negations(review["comment"]) for review in reviews]
+    sentiments = [1 if review["sentiment"] == "positive" else 0 for review in reviews]
+
+    # Split data into training and test sets
+    X_train, X_test, y_train, y_test = train_test_split(comments, sentiments, test_size=0.25, random_state=42)
+
+    # Create a pipeline with TF-IDF and Logistic Regression
+    pipeline = Pipeline([
+        ('tfidf', TfidfVectorizer(stop_words='english', ngram_range=(1, 2))),  # TF-IDF with unigrams and bigrams
+        ('lr', LogisticRegression(max_iter=1000))  # Logistic Regression classifier
+    ])
+
+    # Define hyperparameter grid for GridSearch
+    param_grid = {
+        'tfidf__max_df': [0.7, 0.8, 0.9],
+        'tfidf__min_df': [1, 2, 3],
+        'lr__C': [0.1, 1.0, 10.0]  # Regularization strength
+    }
+
+    # GridSearchCV for hyperparameter tuning
+    grid_search = GridSearchCV(pipeline, param_grid, cv=5, scoring='accuracy', verbose=1, n_jobs=-1)
+    grid_search.fit(X_train, y_train)
+
+    # Save the best model manually
+    best_model = grid_search.best_estimator_
+    y_pred = best_model.predict(X_test)
+    y_prob = best_model.predict_proba(X_test)[:, 1]
+
+    accuracy = accuracy_score(y_test, y_pred)
+    classification_rep = classification_report(y_test, y_pred, target_names=["Negative", "Positive"], output_dict=False)
+    confusion_mat = confusion_matrix(y_test, y_pred).tolist()  # Save as a list for JSON compatibility
+    avg_precision = average_precision_score(y_test, y_prob)
+
+    model_data = {
+        'tfidf': {
+            'max_df': grid_search.best_params_['tfidf__max_df'],
+            'min_df': grid_search.best_params_['tfidf__min_df']
+        },
+        'lr': {
+            'C': grid_search.best_params_['lr__C']
+        },
+        'X_train': X_train,
+        'y_train': y_train,
+        'metrics': {
+            'accuracy': accuracy,
+            'classification_report': classification_rep,
+            'confusion_matrix': confusion_mat,
+            'average_precision': avg_precision
+        }
+    }
+    with open(model_path, 'w') as model_file:
+        json.dump(model_data, model_file)
+    print(f"Model saved to {model_path}")
+
+    # Print metrics
+    print(f"Model Accuracy: {accuracy * 100:.2f}%")
+    print("Classification Report:")
+    print(classification_rep)
+    print("Confusion Matrix:")
+    print(confusion_mat)
+    print(f"Average Precision (AP): {avg_precision:.2f}")
+
+# Predict sentiment for a new comment
+def predict_sentiment(comment):
+    # Apply lexicon-based prediction first
+    lexicon_result = lexicon_based_prediction(handle_negations(comment))
+    if lexicon_result:
+        return lexicon_result
+
+    # Apply model-based prediction
+    processed_comment = handle_negations(comment)
+    prediction = best_model.predict([processed_comment])[0]
+    return "positive" if prediction == 1 else "negative"
+
+# Get user input and predict
+user_comment = input("Please enter an example comment: ")
+predicted_sentiment = predict_sentiment(user_comment)
+print(f"The predicted sentiment for the given review is: {predicted_sentiment}")
